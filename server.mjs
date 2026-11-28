@@ -81,7 +81,7 @@ function cli(args,input,timeout,signal){
 }
 const cliModel=process.env.CLAUDE_CODE_MODEL||'sonnet';
 // Claude Code wird auch mit API-Schlüssel gebraucht: Die direkte Umsetzung läuft immer über seine Agenten.
-const cliOk=process.env.SPECIT_NO_CLAUDE_CODE!=='1'&&await cli(['--version'],'',15000).then(()=>true,()=>false);
+const cliOk=!supervised&&process.env.SPECIT_NO_CLAUDE_CODE!=='1'&&await cli(['--version'],'',15000).then(()=>true,()=>false);
 const hasCli=!key&&cliOk;
 // Welches Modell tatsächlich arbeitet: Claude Code nimmt Kurznamen wie „sonnet“ an; die genaue Kennung steht erst in der Antwort.
 const cliVersion=cliOk?await cli(['--version'],'',15000).then(v=>(String(v).match(/\d+\.\d+\.\d+/)||[''])[0],()=>''):'';
@@ -102,7 +102,7 @@ async function probeGpu(){
  }catch{gpuInfo={server:'lokaler Server '+new URL(b.origin).host}}
 }
 const preloads=new SpecPreloadCache();
-const externalBackends=generationBackends(process.env);probeGpu();
+const externalBackends=generationBackends(process.env);if(!supervised)probeGpu();
 const startNow="\n\nSchreibe sofort los, ohne Vorüberlegung: Das erste Zeichen deiner Antwort ist „#“ der Hauptüberschrift; die Gedankenarbeit geschieht beim Schreiben, Abschnitt für Abschnitt.",startJson="\n\nAntworte sofort, ohne Vorüberlegung: Das erste Zeichen deiner Antwort ist „{“.";
 const meter=new AsyncLocalStorage();meterReady=true;const wordsOf=t=>(String(t).match(/\S+/g)||[]).length;
 const profileFor=(use='')=>{
@@ -341,7 +341,7 @@ const probe=(cmd,args)=>new Promise(resolve=>{
   c.on('error',()=>{clearTimeout(t);resolve(false)});c.on('close',code=>{clearTimeout(t);resolve(code===0)});
  }catch{resolve(false)}
 });
-const codexOk=process.env.SPECIT_NO_CODEX!=='1'&&await probe('codex',['--version']);
+const codexOk=!supervised&&process.env.SPECIT_NO_CODEX!=='1'&&await probe('codex',['--version']);
 function codexAsk(instruction,data,use=''){
  const content=system+'\n\n'+instruction+'\n\nProjektdaten (JSON):\n'+JSON.stringify(data),dir=tmpdir(),file='specit-review-'+Date.now()+'-'+Math.floor(Math.random()*1e6)+'.txt';
  return new Promise((resolve,reject)=>{
@@ -390,7 +390,7 @@ function usedModels(){
 }
 const reviewers=[...(key?[{id:'claude',name:'Claude',models:[claudeModels.find(m=>m.id===model)||{id:model,name:model}]}]:cliOk?[{id:'claude',name:'Claude',models:claudeModels}]:[]),...(codexOk?[{id:'codex',name:'Codex',models:await codexModels()}]:[])];
 // Neues Repository auf GitHub anlegen: über die GitHub-CLI mit der Anmeldung des Nutzers, leer und standardmäßig privat
-const ghOk=process.env.SPECIT_NO_GITHUB!=='1'&&await probe('gh',['auth','status']);
+const ghOk=!supervised&&process.env.SPECIT_NO_GITHUB!=='1'&&await probe('gh',['auth','status']);
 function createRepo(b){
  const name=String(b&&b.name||'').trim(),visibility=b&&b.visibility==='public'?'public':'private';
  if(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(name))throw Error('Name des Repositorys: Buchstaben, Ziffern, Punkt, Binde- und Unterstrich, höchstens 100 Zeichen.');
@@ -913,7 +913,9 @@ function shutdown(){
  process.stdin.pause();
  // Drain active responses before exiting. Workspace staging writes are synchronous
  // and remove their own temporary file in finally, including on failure.
- server.close(err=>{if(err){console.error('SpecIt: Server konnte nicht sauber beendet werden.');process.exit(1);}process.exit(0);});
+ const drain=()=>server.close(err=>{if(err){console.error('SpecIt: Server konnte nicht sauber beendet werden.');process.exit(1);}process.exit(0);});
+ // EOF may arrive while listen is still binding the loopback socket.
+ if(server.listening)drain();else server.once('listening',drain);
 }
 if(supervised){
  for(const sig of ['SIGINT','SIGTERM'])process.on(sig,shutdown);
