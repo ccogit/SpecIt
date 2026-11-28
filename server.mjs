@@ -607,6 +607,9 @@ function alive(req,res){
  });
 }
 const server=http.createServer(async(req,res)=>{
+ // A response finishing during drain can turn its socket idle after close()
+ // has already swept idle sockets. Close it without waiting for keep-alive.
+ if(supervised)res.once('finish',()=>{if(stopping)setImmediate(()=>server.closeIdleConnections());});
  if(workspaceHttp)return workspaceHttp(req,res);
  meter.enterWith({context:0,out:0,calls:0,timings:[],mode:''});
  if(![host+':'+port,'localhost:'+port].includes(req.headers.host))return send(res,403,{error:'Host nicht erlaubt.'});
