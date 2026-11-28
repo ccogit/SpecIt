@@ -337,3 +337,23 @@ Streaming-Markdown-Modus erscheint die fertige Textstruktur erst nach
 Abschluss des JSON-Aufrufs. Das Verfahren verwendet die bestehende
 Claude-Anbindung und benötigt keine zusätzliche Hardware.
 
+## Betrieb unter Aira
+
+Aira startet SpecIt als privaten Kindprozess auf Loopback (Node 22 oder neuer).
+Der Supervisor setzt:
+
+- `SPECIT_SUPERVISED=1`: überwachter Betrieb ohne automatisches Beenden beim Schließen einer Seite.
+- `SPECIT_WORKSPACE_CONFIG`: Pfad zur privaten, gültigen Scope-Datei (Pflicht im überwachten Modus; bei fehlendem oder ungültigem Scope endet SpecIt mit Exit-Code 2).
+- `SPECIT_WORKSPACE_STAGE_DIR`: Pfad zum privaten Staging-Verzeichnis für Paketübergaben (optional; Standard: `workspace-stage` unter dem Aira-Projektarchiv).
+
+Zusätzlich kann Aira `PORT=0` setzen, um einen freien Port vom Betriebssystem zu erhalten.
+Nach erfolgreichem Listen schreibt SpecIt genau eine JSON-Zeile auf stdout
+mit `specit_ready: 1`, `port` (tatsächlicher Port), `instance_id` (aus dem Scope)
+und `adapter_version: 1`. Andere Startdiagnosen gehören auf stderr.
+Der Supervisor hält stdin offen; EOF, SIGTERM und SIGINT veranlassen ein geordnetes
+Beenden mit Exit-Code 0 nach Abschluss laufender Antworten.
+Die Staging-Operation entfernt ihre temporäre Datei auch bei Fehlern;
+fertige Stage-Pakete bleiben für Aira erhalten. Ohne `SPECIT_SUPERVISED=1`
+bleibt der bisherige Startmodus erhalten.
+Der private Workspace-Vertrag ist in [docs/aira-workspace-adr.md](docs/aira-workspace-adr.md) beschrieben.
+
