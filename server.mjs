@@ -13,7 +13,7 @@ import { airaZip } from './aira-zip.mjs';
 import { previewAira, exportAira } from './aira-export.mjs';
 import { createFeedbackApi, feedbackRoute } from './aira-feedback-api.mjs';
 import { createOriginArchive, maxOriginRequestBytes } from './origin-archive.mjs';
-import { createWorkspaceHttp } from './aira-workspace-http.mjs';
+import { createWorkspaceHttp, readWorkspaceConfig } from './aira-workspace-http.mjs';
 import { createProjectStore } from './aira-project-store.mjs';
 import { createProjectApi, projectRoutes, projectError } from './aira-project-api.mjs';
 import { makeProjectRecord, verifyProjectPackage, zipProjectFiles } from './aira-project-package.mjs';
@@ -41,6 +41,18 @@ import { withToc } from './markdown.mjs';
 import { specFrame, corePrompt, coreChapters, mergeSpec, updatePrompt } from './blocks.mjs';
 import { stitchKey, createProject, generateLayout, generateVariants, downloadFile, isProjectId, isScreenId, isFileName, variantCount, device } from './stitch.mjs';
 const host='127.0.0.1', port=Number(process.env.PORT||3000);
+const supervised=process.env.SPECIT_SUPERVISED==='1';
+const workspaceConfig=process.env.SPECIT_WORKSPACE_CONFIG;
+let supervisedScope;
+if(supervised){
+ try{
+  if(!workspaceConfig)throw Error('missing scope');
+  supervisedScope=readWorkspaceConfig(path.resolve(workspaceConfig));
+ }catch{
+  console.error('SpecIt: SPECIT_SUPERVISED=1 erfordert eine gültige SPECIT_WORKSPACE_CONFIG.');
+  process.exit(2);
+ }
+}
 const key=process.env.ANTHROPIC_API_KEY?.trim(),model=process.env.ANTHROPIC_MODEL||'claude-sonnet-4-6';
 const html=await readFile(new URL('./public/index.html',import.meta.url));
 const originMigrationHtml=await readFile(new URL('./public/origin-migration.html',import.meta.url));
@@ -402,8 +414,8 @@ const projectsDir=path.resolve(process.env.SPECIT_PROJECTS_DIR||path.join(homedi
 const projectArchiveDir=path.resolve(process.env.SPECIT_AIRA_STORE_DIR||path.join(homedir(),'.specit','aira-projects'));
 const projectStore=createProjectStore(projectArchiveDir,{validatePackage:verifyProjectPackage});
 const originArchive=createOriginArchive(path.resolve(process.env.SPECIT_ORIGIN_ARCHIVE_DIR||path.join(projectArchiveDir,'origin-backups')),{getProjects:()=>projectStore.active().projects});
-const workspaceConfig=process.env.SPECIT_WORKSPACE_CONFIG;
-const workspaceHttp=workspaceConfig?createWorkspaceHttp({store:projectStore,configFile:path.resolve(workspaceConfig),stageDir:path.resolve(process.env.SPECIT_WORKSPACE_STAGE_DIR||path.join(projectArchiveDir,'workspace-stage')),zipFiles:zipProjectFiles,host:host+':'+port}):null;
+const makeWorkspaceHttp=actualPort=>createWorkspaceHttp({store:projectStore,configFile:path.resolve(workspaceConfig),stageDir:path.resolve(process.env.SPECIT_WORKSPACE_STAGE_DIR||path.join(projectArchiveDir,'workspace-stage')),zipFiles:zipProjectFiles,host:host+':'+actualPort});
+let workspaceHttp=workspaceConfig&&!supervised?makeWorkspaceHttp(port):null;
 const feedbackApi=createFeedbackApi({store:projectStore,root:projectArchiveDir,owner:process.env.SPECIT_AIRA_FEEDBACK_OWNER});
 const projectApi=createProjectApi({store:projectStore,runStatus,normalizePlan:validatePlan,preview:previewAira,buildFiles:input=>buildAiraV2Export(input).files,
  exportFiles:exportAira,zipFiles:zipProjectFiles,makeRecord:makeProjectRecord,validateRecord:validateV2Restore});
@@ -578,10 +590,11 @@ async function sketchPass(b,signal,onText=()=>{}){
  return {source:'claude',svg,pass:first?1:2};
 }
 // Beim Beenden keine Agenten verwaist weiterlaufen lassen
-process.on('exit',killAgents);for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>process.exit(0));
+process.on('exit',killAgents);
+if(!supervised)for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>process.exit(0));
 // Lebenszeichen: Jede geöffnete Seite hält eine Verbindung. Ist die letzte geschlossen (Tab oder Browser zu),
 // beendet sich der Server und gibt den Port frei. Die Frist überbrückt ein Neuladen der Seite.
-const keepRunning=process.env.SPECIT_KEEP_RUNNING==='1',grace=Number(process.env.SPECIT_EXIT_AFTER_MS)||4000;
+const keepRunning=supervised||process.env.SPECIT_KEEP_RUNNING==='1',grace=Number(process.env.SPECIT_EXIT_AFTER_MS)||4000;
 let pages=0,exitTimer=null;
 const bootId=Date.now().toString(36);
 function alive(req,res){
@@ -593,7 +606,7 @@ function alive(req,res){
   if(pages<=0&&!keepRunning)exitTimer=setTimeout(()=>{console.log('SpecIt: Seite geschlossen – Server beendet.');process.exit(0)},grace);
  });
 }
-http.createServer(async(req,res)=>{
+const server=http.createServer(async(req,res)=>{
  if(workspaceHttp)return workspaceHttp(req,res);
  meter.enterWith({context:0,out:0,calls:0,timings:[],mode:''});
  if(![host+':'+port,'localhost:'+port].includes(req.headers.host))return send(res,403,{error:'Host nicht erlaubt.'});
@@ -892,4 +905,27 @@ http.createServer(async(req,res)=>{
  }
  if(busy||Date.now()-lastAI<1500)return send(res,429,{error:'Analyse läuft oder wurde gerade begonnen. Bitte erneut versuchen.'});
  sketchAbort?.abort();busy=true;lastAI=Date.now();watch(res);try{send(res,200,await claude(data))}catch(e){send(res,502,{error:e.message||'Claude nicht erreichbar.'})}finally{busy=false;currentAbort=null}
-}).listen(port,host,()=>console.log('SpecIt: http://'+host+':'+port+' ('+(key?'Claude verfügbar':hasCli?'Claude über Claude Code verfügbar':'Demo')+(stitchKey()?', Stitch verfügbar':'')+')'));
+});
+let stopping=false;
+function shutdown(){
+ if(stopping)return;
+ stopping=true;
+ process.stdin.pause();
+ // Drain active responses before exiting. Workspace staging writes are synchronous
+ // and remove their own temporary file in finally, including on failure.
+ server.close(err=>{if(err){console.error('SpecIt: Server konnte nicht sauber beendet werden.');process.exit(1);}process.exit(0);});
+}
+if(supervised){
+ for(const sig of ['SIGINT','SIGTERM'])process.on(sig,shutdown);
+ process.stdin.once('end',shutdown);
+ process.stdin.once('close',shutdown);
+ process.stdin.once('error',shutdown);
+ process.stdin.resume();
+}
+server.listen(port,host,()=>{
+ if(supervised){
+  const actualPort=server.address().port;
+  workspaceHttp=makeWorkspaceHttp(actualPort);
+  if(!stopping)console.log(JSON.stringify({specit_ready:1,port:actualPort,instance_id:supervisedScope.instance_id,adapter_version:1}));
+ }else console.log('SpecIt: http://'+host+':'+port+' ('+(key?'Claude verfügbar':hasCli?'Claude über Claude Code verfügbar':'Demo')+(stitchKey()?', Stitch verfügbar':'')+')');
+});
